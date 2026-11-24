@@ -1,23 +1,35 @@
 "use strict";
 
 /*
- * ORGANIZACIÓN MVC EN UN ÚNICO ARCHIVO:
- * Modelo: lectura y transformación de la planificación (parseCSV,
- * detectMonths, getMonthData y calculateStats).
- * Vista: renderizado de paneles y calendarios.
- * Controlador: eventos de interfaz y coordinación de acciones.
- * El flujo de informes queda separado en ReportModel, ReportView
- * y ReportController.
+ * TURNOS OPERACIONES · lógica de la aplicación
+ *
+ * FLUJO DE DATOS
+ *   js/plan.js (PLAN) ─▶ buildRowsFromPlan() ─▶ rows  (matriz con forma de CSV)
+ *   rows ─▶ detectMonths()   ─▶ months     (qué meses hay y en qué columnas)
+ *   rows ─▶ fillOperators()  ─▶ operators  (una fila por persona)
+ *   render() dibuja las vistas usando months, operators y los filtros.
+ *
+ * ORGANIZACIÓN (orden aproximado del archivo)
+ *   1. Configuración y estado global      5. Modelo: meses, operadores, datos, estadísticas
+ *   2. Utilidades                         6. Vista: paneles y calendarios
+ *   3. Código heredado del CSV            7. Controlador: filtros, botones, tema
+ *   4. Generador de turnos desde el plan  8. Informes Excel, exportación .ics y arranque
+ *
+ * PATRÓN MVC
+ *   Modelo (datos y cálculo) · Vista (render*) · Controlador (eventos).
+ *   Los informes siguen el mismo patrón con ReportModel, ReportView y ReportController.
  */
 
 /* =========================================
    CONFIGURACIÓN
 ========================================= */
 
+// Claves de localStorage. Las del CSV son heredadas; THEME_KEY (más abajo) sigue en uso.
 const STORAGE_KEY = "turnos_operaciones_csv_v1";
 const OPERATOR_KEY = "turnos_operaciones_operator_v1";
 const YEAR_KEY = "turnos_operaciones_year_v1";
 
+// Nombres de mes en mayúsculas: se comparan con la cabecera de `rows` (ver detectMonths).
 const MONTHS = [
   "ENERO",
   "FEBRERO",
@@ -33,6 +45,8 @@ const MONTHS = [
   "DICIEMBRE",
 ];
 
+// Catálogo de turnos. Código = letra del turno (M/T/N) + centro (A = Arteixo, L = Laracha).
+// Para añadir un turno nuevo hay que declararlo aquí y darle color en el CSS (.xx).
 const SHIFTS = {
   MA: { name: "Mañana Arteixo", time: "07:00 - 15:00" },
   ML: { name: "Mañana Laracha", time: "07:00 - 15:00" },
@@ -42,18 +56,28 @@ const SHIFTS = {
   NL: { name: "Noche Laracha", time: "23:00 - 07:00" },
 };
 
+// Iniciales de día de la semana; el índice coincide con Date.getDay() (0 = domingo).
 const WEEKDAYS = ["D", "L", "M", "X", "J", "V", "S"];
 
-let rows = [];
-let months = [];
-let operators = [];
-let currentOperator = null;
+// ---- Estado global (lo comparten todas las funciones) ----
+let rows = []; // matriz [fila][columna]: fila 0 meses, 1 día semana, 2 día del mes, 3+ operadores
+let months = []; // [{ name, index, year, start, end }] columnas de `rows` de cada mes
+let operators = []; // [{ name, row }] personas con al menos un turno
+let currentOperator = null; // operador elegido; null = vista conjunta de todos
 
 let csvContent = "";
 let restoredFromStorage = false;
-let selectedMonthFilter = "all";
-let statsStartDate = "";
+let selectedYearFilter = "all"; // filtro de año: "all" o "2027"
+let selectedMonthFilter = "all"; // filtro de mes: "all" o índice 0-11 como texto ("6" = julio)
+let statsStartDate = ""; // rango del resumen (YYYY-MM-DD); vacío = año completo
 let statsEndDate = "";
+const OVERRIDES_KEY = "turnos_operaciones_overrides_v1";
+const SWAPS_KEY = "turnos_operaciones_swaps_v1";
+const AUDIT_KEY = "turnos_operaciones_audit_v1";
+let runtimeOverrides = [];
+let swapRequests = [];
+let auditLog = [];
+let selectedTeamFilter = "all";
 
 const $ = (id) => document.getElementById(id);
 
@@ -61,6 +85,10 @@ const $ = (id) => document.getElementById(id);
    UTILIDADES
 ========================================= */
 
+/**
+ * Pasa a MAYÚSCULAS, sin tildes ni espacios sobrantes. Sirve para comparar textos
+ * ("Marzo " y "MARZO" dan el mismo resultado).
+ */
 function normalize(value) {
   return String(value ?? "")
     .trim()
@@ -69,6 +97,9 @@ function normalize(value) {
     .toUpperCase();
 }
 
+/**
+ * Escapa & < > " ' antes de meter texto en innerHTML, para no inyectar HTML por error.
+ */
 function escapeHTML(value) {
   return String(value ?? "").replace(
     /[&<>"']/g,
@@ -83,6 +114,10 @@ function escapeHTML(value) {
   );
 }
 
+/**
+ * Año de referencia leído del input oculto #year (si no es válido, el año actual).
+ * Solo se usa como año de respaldo y para el resumen anual.
+ */
 function getYear() {
   const year = Number($("year").value);
 
@@ -91,10 +126,17 @@ function getYear() {
     : new Date().getFullYear();
 }
 
+/**
+ * Fecha de hoy. Está en una función aparte para poder simularla en pruebas.
+ */
 function getToday() {
   return new Date();
 }
 
+/**
+ * Deja seleccionados el año y el mes actuales en los filtros y refresca los selectores.
+ * Si el mes actual no existe en `months`, muestra todos.
+ */
 function selectCurrentMonthByDefault() {
   const today = new Date();
 
@@ -103,11 +145,15 @@ function selectCurrentMonthByDefault() {
       month.index === today.getMonth() && month.year === today.getFullYear(),
   );
 
-  selectedMonthFilter = current ? `${current.year}-${current.index}` : "all";
+  selectedYearFilter = current ? String(current.year) : "all";
+  selectedMonthFilter = current ? String(current.index) : "all";
 
-  updateMonthFilterOptions();
+  updateFilterOptions();
 }
 
+/**
+ * Tras dibujar, desplaza la página hasta la celda de hoy (#today) o, si no existe, al mes actual.
+ */
 function scrollToTodayAfterRender() {
   requestAnimationFrame(() => {
     const today = new Date();
@@ -127,6 +173,9 @@ function scrollToTodayAfterRender() {
   });
 }
 
+/**
+ * Fecha en español, p. ej. "sábado, 14 de noviembre de 2026". `options` permite cambiar el formato.
+ */
 function formatDate(date, options = {}) {
   return date.toLocaleDateString("es-ES", {
     weekday: "long",
@@ -137,6 +186,9 @@ function formatDate(date, options = {}) {
   });
 }
 
+/**
+ * Clase CSS de un turno ("MA" → "ma"), o "" si el código no existe en SHIFTS.
+ */
 function shiftClass(code) {
   return SHIFTS[code] ? code.toLowerCase() : "";
 }
@@ -145,6 +197,9 @@ function shiftClass(code) {
    GUARDADO AUTOMÁTICO
 ========================================= */
 
+/**
+ * HEREDADO (versión con CSV): guarda el CSV cargado en localStorage. Ya no se usa con el plan.
+ */
 function saveCSV(content) {
   try {
     localStorage.setItem(STORAGE_KEY, content);
@@ -169,6 +224,9 @@ function saveCSV(content) {
   }
 }
 
+/**
+ * HEREDADO (versión con CSV): recupera el CSV guardado. Ya no se usa con el plan.
+ */
 function restoreCSV() {
   try {
     const savedCSV = localStorage.getItem(STORAGE_KEY);
@@ -225,17 +283,42 @@ function restoreCSV() {
     updateStorageStatus(false);
   }
 }
-/*
-function updateStorageStatus(saved) {
+/**
+ * Muestra en la cabecera una etiqueta de estado. `saved` elige el estilo; `text` el mensaje.
+ */
+function updateStorageStatus(saved, text) {
+  const label =
+    text ||
+    (saved
+      ? "● Planificación guardada en este dispositivo"
+      : "○ Sin planificación guardada");
   $("storageStatus").innerHTML = saved
-    ? '<span class="storage-status">● Planificación guardada en este dispositivo</span>'
-    : '<span class="storage-status" style="background:#f1f5f9;color:#64748b">○ Sin planificación guardada</span>';
-}*/
+    ? `<span class="storage-status">${label}</span>`
+    : `<span class="storage-status" style="background:#f1f5f9;color:#64748b">${label}</span>`;
+}
+
+/* Decodifica UTF-8 y, si no es válido, Windows-1252 (CSV de Excel). */
+/**
+ * Convierte bytes a texto: intenta UTF-8 y, si no es válido, Windows-1252 (CSV de Excel).
+ */
+function decodeCSV(buffer) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true })
+      .decode(buffer)
+      .replace(/^\uFEFF/, "");
+  } catch {
+    return new TextDecoder("windows-1252").decode(buffer);
+  }
+}
 
 /* =========================================
    LECTOR CSV
 ========================================= */
 
+/**
+ * HEREDADO: lector CSV propio (detecta ; o , y respeta comillas). Devuelve una matriz de filas.
+ * Solo lo usan el cargador manual y las pruebas; el plan genera esa misma matriz directamente.
+ */
 function parseCSV(text) {
   const firstLine = text.split(/\r?\n/)[0] || "";
 
@@ -288,9 +371,137 @@ function parseCSV(text) {
 }
 
 /* =========================================
+   GENERADOR DE TURNOS (a partir de js/plan.js)
+   Produce la misma matriz que antes se leía del CSV,
+   así el resto de la aplicación no cambia.
+========================================= */
+
+/**
+ * Genera `rows` a partir de PLAN (js/plan.js). Devuelve [cabecera de meses, días de la semana,
+ * días del mes, ...una fila por persona]. Cubre desde (año actual - aniosAtras) hasta
+ * (año actual + aniosAdelante), sin pasar de PLAN.inicio. Es la única fuente de datos.
+ */
+function buildRowsFromPlan() {
+  if (!/^[MTN_]+$/.test(PLAN.ciclo)) {
+    throw new Error("El ciclo solo admite M, T, N y _.");
+  }
+
+  const DAY = 86400000;
+  const LEN = PLAN.ciclo.length;
+  const mod = (a, n) => ((a % n) + n) % n;
+  const pad = (n) => String(n).padStart(2, "0");
+  const iso = (d) =>
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const [py, pm, pd] = PLAN.inicio.split("-").map(Number);
+  const ancla = Date.UTC(py, pm - 1, pd);
+  // El cambio de centro de los equipos que alternan ocurre tras el descanso largo.
+  const cambio = PLAN.ciclo.search(/_[^_]/) + 1;
+
+  /**
+   * Código de turno de UNA persona en UNA fecha, o "" si libra. Pasos:
+   * 1) ¿la persona pertenece al equipo en esa fecha? (desde/hasta)
+   * 2) n = días desde PLAN.inicio; posición en el ciclo = (n + desfase) mod longitud
+   * 3) letra del ciclo + centro (si alterna, el centro se invierte cada ciclo tras el descanso)
+   * 4) las excepciones del plan sustituyen el resultado
+   */
+  function shiftFor(team, member, date) {
+    const key = iso(date);
+    if (
+      (member.desde && key < member.desde) ||
+      (member.hasta && key > member.hasta)
+    ) {
+      return "";
+    }
+
+    // Días desde el inicio, en UTC para que el cambio de hora no afecte.
+    const n = Math.round(
+      (Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) - ancla) /
+        DAY,
+    );
+    const letter = PLAN.ciclo[mod(n + team.desfase, LEN)];
+    let code = "";
+
+    if (letter !== "_") {
+      let centro = member.centro;
+      const bloque = Math.floor((n + team.desfase - cambio) / LEN);
+      if (member.alternaCentro && mod(bloque, 2) === 1) {
+        centro = centro === "A" ? "L" : "A";
+      }
+      code = letter + centro;
+    }
+
+    PLAN.excepciones.forEach((e) => {
+      if (
+        e.operador !== member.nombre ||
+        key < e.desde ||
+        key > (e.hasta || e.desde)
+      )
+        return;
+      if (e.turno !== undefined) code = e.turno;
+      else if (e.centro && code) code = code[0] + e.centro;
+    });
+
+    return code;
+  }
+
+  const year = new Date().getFullYear();
+  const planStart = new Date(py, pm - 1, 1);
+  const first = new Date(
+    Math.max(planStart, new Date(year - PLAN.aniosAtras, 0, 1)),
+  );
+  const lastYear = year + PLAN.aniosAdelante;
+
+  // nombre -> entradas { team, member }. Una persona puede tener varias (traslados entre equipos)
+  // con periodos desde/hasta distintos, y sale en una única fila.
+  const byName = new Map();
+  PLAN.equipos.forEach((team) =>
+    team.miembros.forEach((member) => {
+      if (!byName.has(member.nombre)) byName.set(member.nombre, []);
+      byName.get(member.nombre).push({ team, member });
+    }),
+  );
+  const names = [...byName.keys()];
+  const isActive = (member, key) =>
+    !(
+      (member.desde && key < member.desde) ||
+      (member.hasta && key > member.hasta)
+    );
+  const head = [String(first.getFullYear())];
+  const weekdays = [""];
+  const numbers = [""];
+  const body = names.map((name) => [name]);
+
+  for (let y = first.getFullYear(); y <= lastYear; y++) {
+    for (
+      let m = y === first.getFullYear() ? first.getMonth() : 0;
+      m < 12;
+      m++
+    ) {
+      const days = new Date(y, m + 1, 0).getDate();
+      for (let day = 1; day <= days; day++) {
+        const date = new Date(y, m, day);
+        head.push(day === 1 ? MONTHS[m] : "");
+        weekdays.push(WEEKDAYS[date.getDay()]);
+        numbers.push(String(day));
+        const key = iso(date);
+        names.forEach((name, i) => {
+          const entry = byName
+            .get(name)
+            .find(({ member }) => isActive(member, key));
+          body[i].push(entry ? shiftFor(entry.team, entry.member, date) : "");
+        });
+      }
+    }
+  }
+
+  return [head, weekdays, numbers, ...body];
+}
+
+/* =========================================
    CARGAR ARCHIVO
 ========================================= */
 
+// HEREDADO: #csvFile está oculto en index.html, así que este bloque no se ejecuta salvo que lo muestres.
 $("csvFile").addEventListener("change", function (event) {
   const file = event.target.files[0];
 
@@ -305,7 +516,7 @@ $("csvFile").addEventListener("change", function (event) {
 
   reader.onload = function (e) {
     try {
-      const content = e.target.result.replace(/^\uFEFF/, "");
+      const content = decodeCSV(e.target.result);
 
       const parsed = parseCSV(content);
 
@@ -344,7 +555,7 @@ $("csvFile").addEventListener("change", function (event) {
       $("printBtn").disabled = false;
       $("exportBtn").disabled = false;
       $("monthFilter").disabled = false;
-      updateMonthFilterOptions();
+      updateFilterOptions();
       render();
       scrollToTodayAfterRender();
     } catch (error) {
@@ -357,13 +568,18 @@ $("csvFile").addEventListener("change", function (event) {
     alert("No se pudo leer el archivo.");
   };
 
-  reader.readAsText(file, "ISO-8859-1");
+  reader.readAsArrayBuffer(file);
 });
 
 /* =========================================
    DETECTAR MESES
 ========================================= */
 
+/**
+ * Recorre la fila 0 de `rows` y rellena `months`. Una celda con año ("2026") fija el año de los
+ * meses siguientes; si no hay, se suma un año al pasar de diciembre a enero.
+ * Cada mes ocupa las columnas desde su inicio hasta el inicio del siguiente.
+ */
 function detectMonths() {
   months = [];
 
@@ -376,6 +592,13 @@ function detectMonths() {
   monthRow.forEach((value, index) => {
     const monthName = normalize(value);
     const monthIndex = MONTHS.indexOf(monthName);
+
+    // Un año explícito en la cabecera fija el año de los meses siguientes.
+    if (/^20\d\d$/.test(monthName)) {
+      currentYear = Number(monthName);
+      previousMonth = -1;
+      return;
+    }
 
     if (monthIndex !== -1) {
       // Al pasar de diciembre a enero comienza el año siguiente.
@@ -410,6 +633,10 @@ function detectMonths() {
    OPERADORES
 ========================================= */
 
+/**
+ * Rellena `operators` con las filas (desde la 3) que tengan al menos un turno válido y rellena
+ * el desplegable de operadores. Deja la vista conjunta (currentOperator = null) por defecto.
+ */
 function fillOperators() {
   operators = [];
 
@@ -471,6 +698,10 @@ $("operator").addEventListener("change", function () {
    TURNOS DEL MES
 ========================================= */
 
+/**
+ * Turnos de una fila en un mes. Devuelve Map(día → código): "" = libre. Los días que no están
+ * en `rows` no aparecen en el Map (= "sin datos").
+ */
 function getMonthData(month, row) {
   const result = new Map();
   const daysRow = rows[2];
@@ -485,9 +716,28 @@ function getMonthData(month, row) {
     result.set(day, SHIFTS[code] ? code : "");
   }
 
+  // Los cambios introducidos desde la interfaz prevalecen sobre el ciclo base.
+  runtimeOverrides.forEach((item) => {
+    if (item.operator !== row?.[0]) return;
+    const from = new Date(item.from + "T00:00:00");
+    const to = new Date(item.to + "T00:00:00");
+    for (
+      let date = new Date(month.year, month.index, 1);
+      date <= new Date(month.year, month.index + 1, 0);
+      date.setDate(date.getDate() + 1)
+    ) {
+      if (date >= from && date <= to) {
+        result.set(date.getDate(), SHIFTS[item.shift] ? item.shift : "");
+      }
+    }
+  });
+
   return result;
 }
 
+/**
+ * Turno de una fila en una fecha concreta. Devuelve el código, "" (libre) o null (sin datos).
+ */
 function getShiftForDate(date, row) {
   const month = months.find(
     (m) => m.index === date.getMonth() && m.year === date.getFullYear(),
@@ -506,6 +756,10 @@ function getShiftForDate(date, row) {
    ESTADÍSTICAS
 ========================================= */
 
+/**
+ * Cuenta turnos por tipo, por centro y días libres hasta HOY (los días futuros no cuentan).
+ * Sin fechas elegidas usa el año de referencia; con fechas, el rango. Devuelve { stats, totalDays }.
+ */
 function calculateStats(row, startDate = "", endDate = "") {
   const stats = {
     MA: 0,
@@ -564,11 +818,20 @@ function calculateStats(row, startDate = "", endDate = "") {
 
   return { stats, totalDays };
 }
+/**
+ * Dibuja el panel "Resumen de turnos" de un operador, con el filtro de fechas y sus botones.
+ */
 function renderStats(row) {
   const result = calculateStats(row, statsStartDate, statsEndDate);
   const stats = result.stats;
+  const totalHours =
+    ["MA", "ML", "TA", "TL", "NA", "NL"].reduce(
+      (sum, code) => sum + stats[code],
+      0,
+    ) * 8;
 
   const cards = [
+    ["HORAS", "Horas trabajadas", "#0f766e", totalHours],
     ["MA", "Mañana Arteixo", "var(--ma)"],
     ["ML", "Mañana Laracha", "var(--ml)"],
 
@@ -602,7 +865,7 @@ function renderStats(row) {
                 <input type="date" id="statsEndDate" value="${statsEndDate}">
             </div>
             <button type="button" id="applyStatsFilter">Aplicar fechas</button>
-            <button type="button" id="clearStatsFilter" class="secondary">Ver año completo</button>
+            <button type="button" id="clearStatsFilter" class="secondary">Ver año completo(hasta hoy) </button> 
         </div>
 
         <p class="stats-period">${escapeHTML(periodLabel)}</p>
@@ -613,7 +876,7 @@ function renderStats(row) {
                 ([code, name, color]) => `
                 <div class="summary-card" style="--accent:${color}">
                     <small>${name}</small>
-                    <strong>${stats[code]}</strong>
+                    <strong>${code === "HORAS" ? totalHours : stats[code]}</strong>
                     <small>${code}</small>
                 </div>
             `,
@@ -651,6 +914,9 @@ function renderStats(row) {
    PANEL DE HOY
 ========================================= */
 
+/**
+ * Panel de hoy del operador seleccionado: su turno de hoy, con horario o "LIBRE".
+ */
 function renderToday(row) {
   const today = getToday();
   const code = getShiftForDate(today, row);
@@ -698,6 +964,9 @@ function renderToday(row) {
    PRÓXIMOS SIETE DÍAS
 ========================================= */
 
+/**
+ * Lista los próximos 7 días del operador seleccionado (hoy incluido).
+ */
 function renderNextTurns(row) {
   const today = getToday();
 
@@ -753,52 +1022,85 @@ function renderNextTurns(row) {
    CALENDARIO
 ========================================= */
 
-function getAvailableCalendarMonths() {
-  // Mostrar todos los meses detectados en el CSV, también los anteriores
-  // al año seleccionado. El año sirve para asignar el año base al CSV,
-  // pero no debe ocultar meses ya planificados.
-  return [...months];
+/**
+ * "JULIO" → "Julio", para mostrar los meses en los selectores.
+ */
+function capitalize(text) {
+  return text.charAt(0) + text.slice(1).toLowerCase();
 }
 
-function updateMonthFilterOptions() {
-  const select = $("monthFilter");
-  if (!select) return;
-
-  const available = getAvailableCalendarMonths();
-
-  select.innerHTML = '<option value="all">Todos los meses disponibles</option>';
-
-  available.forEach((month) => {
-    const option = document.createElement("option");
-
-    option.value = `${month.year}-${month.index}`;
-    option.textContent = `${month.name} ${month.year}`;
-
-    select.appendChild(option);
-  });
-
-  const exists = available.some(
-    (month) => `${month.year}-${month.index}` === selectedMonthFilter,
+/**
+ * Meses que cumplen los filtros de año y mes. Lo usan los calendarios y el informe Excel.
+ */
+function getVisibleMonths() {
+  return months.filter(
+    (month) =>
+      (selectedYearFilter === "all" ||
+        month.year === Number(selectedYearFilter)) &&
+      (selectedMonthFilter === "all" ||
+        month.index === Number(selectedMonthFilter)),
   );
+}
 
-  if (!exists && selectedMonthFilter !== "all") {
+/**
+ * Reconstruye los selectores: años que existen y, dentro del año elegido, sus meses.
+ * Si el valor elegido ya no existe, vuelve a "all". Activa o desactiva los selectores.
+ */
+function updateFilterOptions() {
+  const yearSelect = $("yearFilter");
+  const monthSelect = $("monthFilter");
+  if (!yearSelect || !monthSelect) return;
+
+  // Años disponibles.
+  const years = [...new Set(months.map((month) => month.year))];
+  yearSelect.innerHTML =
+    '<option value="all">Todos los años</option>' +
+    years.map((year) => `<option value="${year}">${year}</option>`).join("");
+  if (
+    selectedYearFilter !== "all" &&
+    !years.includes(Number(selectedYearFilter))
+  ) {
+    selectedYearFilter = "all";
+  }
+  yearSelect.value = selectedYearFilter;
+
+  // Meses que existen dentro del año elegido (sin repetir).
+  const inYear = months.filter(
+    (month) =>
+      selectedYearFilter === "all" || month.year === Number(selectedYearFilter),
+  );
+  const available = [
+    ...new Map(inYear.map((month) => [month.index, month])).values(),
+  ].sort((a, b) => a.index - b.index);
+  monthSelect.innerHTML =
+    '<option value="all">Todos los meses</option>' +
+    available
+      .map(
+        (month) =>
+          `<option value="${month.index}">${capitalize(month.name)}</option>`,
+      )
+      .join("");
+  if (
+    selectedMonthFilter !== "all" &&
+    !available.some((m) => String(m.index) === selectedMonthFilter)
+  ) {
     selectedMonthFilter = "all";
   }
+  monthSelect.value = selectedMonthFilter;
 
-  select.value = selectedMonthFilter;
+  yearSelect.disabled = monthSelect.disabled = months.length === 0;
 }
 
+/**
+ * Vista individual: un calendario mensual (rejilla de 7 columnas) por cada mes visible.
+ * La primera semana se rellena con huecos hasta el día de la semana del día 1.
+ */
 function renderCalendar(row) {
+  const slot = getCurrentSlot();
   $("container").innerHTML = "";
-  updateMonthFilterOptions();
+  updateFilterOptions();
 
-  let visibleMonths = getAvailableCalendarMonths();
-
-  if (selectedMonthFilter !== "all") {
-    visibleMonths = visibleMonths.filter(
-      (month) => `${month.year}-${month.index}` === selectedMonthFilter,
-    );
-  }
+  const visibleMonths = getVisibleMonths();
 
   if (visibleMonths.length === 0) {
     $("container").innerHTML = `
@@ -882,6 +1184,13 @@ function renderCalendar(row) {
         cell.title = "Día libre";
       }
 
+      // Turno en curso: se marca en verde (hoy, o ayer si todavía dura la noche).
+      if (isCurrentShift(date, code, slot)) {
+        cell.classList.add("en-turno");
+        cell.innerHTML += `<div class="ahora-badge">● En turno ahora</div>`;
+        cell.title = `En turno ahora · ${cell.title}`;
+      }
+
       calendar.appendChild(cell);
     }
 
@@ -899,6 +1208,111 @@ function renderCalendar(row) {
   });
 }
 
+const SLOT_ORDER = ["M", "T", "N"];
+const SLOT_NAMES = { M: "Mañana", T: "Tarde", N: "Noche" };
+
+/** ¿Dos fechas son el mismo día? */
+function sameDay(a, b) {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+/**
+ * Turno en curso a la hora `now`: { date, letter }. `date` es el día en que EMPEZÓ el turno.
+ * 07-15 mañana, 15-23 tarde, desde las 23 noche; de 00 a 07 sigue la noche que empezó el día anterior.
+ */
+function getCurrentSlot(now = getToday()) {
+  const h = now.getHours();
+  const letter = h >= 23 ? "N" : h >= 15 ? "T" : h >= 7 ? "M" : "N";
+  return {
+    date: new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - (h < 7 ? 1 : 0),
+    ),
+    letter,
+  };
+}
+
+/** Turno `offset` posiciones antes (-1) o después (+1): M → T → N → M del día siguiente. */
+function shiftSlot(slot, offset) {
+  const idx = SLOT_ORDER.indexOf(slot.letter) + offset;
+  const d = slot.date;
+  return {
+    date: new Date(
+      d.getFullYear(),
+      d.getMonth(),
+      d.getDate() + Math.floor(idx / 3),
+    ),
+    letter: SLOT_ORDER[((idx % 3) + 3) % 3],
+  };
+}
+
+/** Personas de servicio en un turno, por centro: { A: [...], L: [...] }. */
+function whoIsOn(slot) {
+  const group = { A: [], L: [] };
+  operators.forEach((op) => {
+    const code = getShiftForDate(slot.date, op.row);
+    if (code && code[0] === slot.letter) group[code[1]].push(op.name);
+  });
+  return group;
+}
+
+/** ¿Esta celda (día + código de turno) es el turno en curso? Sirve para marcarla en los calendarios. */
+function isCurrentShift(date, code, slot = getCurrentSlot()) {
+  return Boolean(code) && code[0] === slot.letter && sameDay(date, slot.date);
+}
+
+/** Redibuja cuando cambia el turno en curso (a las 07:00, 15:00 y 23:00), sin recargar la página. */
+function watchShiftChange() {
+  const key = () => {
+    const t = getCurrentSlot();
+    return `${t.date.toDateString()}${t.letter}`;
+  };
+  let last = key();
+  setInterval(() => {
+    if (key() === last) return;
+    last = key();
+    render();
+  }, 60000);
+}
+
+/**
+ * Recuadro de la vista conjunta con tres turnos: anterior, en curso (destacado) y siguiente.
+ * Cada uno muestra su horario y las personas de servicio en Arteixo y en Laracha.
+ */
+function renderOnDutyNow() {
+  const now = getToday();
+  const current = getCurrentSlot(now);
+  const hoy = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dia = (slot) => {
+    const diff = Math.round((slot.date - hoy) / 86400000);
+    return diff === -1 ? " · ayer" : diff === 1 ? " · mañana" : "";
+  };
+  const bloque = (titulo, slot, clase) => {
+    const g = whoIsOn(slot);
+    const linea = (centro, lista) =>
+      `<div><span class="now-center">${centro}</span>${lista.length ? lista.map(escapeHTML).join(", ") : "—"}</div>`;
+    const horario = SHIFTS[`${slot.letter}A`].time.replace(/\s*-\s*/, "–");
+    return `<div class="now-slot ${clase}">
+        <div class="now-slot-title">${titulo}</div>
+        <div class="now-slot-sub">${SLOT_NAMES[slot.letter]} · ${horario}${dia(slot)}</div>
+        ${linea("Arteixo", g.A)}${linea("Laracha", g.L)}
+      </div>`;
+  };
+  return `<div class="now-box"><div class="now-grid">
+      ${bloque("⏮ Turno anterior", shiftSlot(current, -1), "prev")}
+      ${bloque("🟢 Ahora en turno", current, "current")}
+      ${bloque("⏭ Siguiente turno", shiftSlot(current, 1), "next")}
+    </div></div>`;
+}
+
+/**
+ * Panel de hoy en la vista conjunta: "Ahora en turno" y el turno de hoy de cada operador.
+ */
 function renderTodayAll() {
   const today = getToday();
   const entries = operators
@@ -920,10 +1334,14 @@ function renderTodayAll() {
 
   $("todayPanel").innerHTML = `
         <h3 class="panel-title">📍 Turnos de hoy · ${escapeHTML(formatDate(today))}</h3>
+        ${renderOnDutyNow()}
         <div class="next-list">${entries}</div>
     `;
 }
 
+/**
+ * Texto informativo del panel de próximos turnos en la vista conjunta.
+ */
 function renderNextAll() {
   $("nextPanel").innerHTML = `
         <h3 class="panel-title">👥 Vista conjunta de operadores</h3>
@@ -935,6 +1353,9 @@ function renderNextAll() {
     `;
 }
 
+/**
+ * Texto informativo del panel de estadísticas en la vista conjunta.
+ */
 function renderStatsAll() {
   $("statsPanel").innerHTML = `
         <h3 class="panel-title">📊 Resumen</h3>
@@ -945,6 +1366,9 @@ function renderStatsAll() {
     `;
 }
 
+/**
+ * Reduce un código a su letra de turno (M, T, N) o "_" si libra.
+ */
 function normalizeShiftPattern(code) {
   code = String(code || "")
     .trim()
@@ -957,6 +1381,10 @@ function normalizeShiftPattern(code) {
   return "_";
 }
 
+/**
+ * Clave de ordenación: letras de turno de los primeros 14 días. Las filas con el mismo patrón
+ * (mismo equipo) quedan juntas en el cuadrante conjunto.
+ */
 function buildPatternKey(operator) {
   const days = [...operator.shifts.keys()].sort((a, b) => a - b).slice(0, 14);
 
@@ -965,16 +1393,16 @@ function buildPatternKey(operator) {
     .join("");
 }
 
+/**
+ * Vista conjunta: una tabla por mes (filas = operadores, columnas = días). Marca la columna de hoy
+ * y desliza en horizontal si no cabe.
+ */
 function renderAllOperatorsCalendar() {
+  const slot = getCurrentSlot();
   $("container").innerHTML = "";
-  updateMonthFilterOptions();
+  updateFilterOptions();
 
-  let visibleMonths = getAvailableCalendarMonths();
-  if (selectedMonthFilter !== "all") {
-    visibleMonths = visibleMonths.filter(
-      (month) => `${month.year}-${month.index}` === selectedMonthFilter,
-    );
-  }
+  const visibleMonths = getVisibleMonths();
 
   if (visibleMonths.length === 0) {
     $("container").innerHTML = `
@@ -986,18 +1414,28 @@ function renderAllOperatorsCalendar() {
   }
 
   visibleMonths.forEach((month) => {
-    const monthData = operators.map((operator) => ({
-      name: operator.name,
-      shifts: getMonthData(month, operator.row),
-    }));
+    const monthData = operators
+      .filter(
+        (operator) =>
+          selectedTeamFilter === "all" ||
+          getOperatorTeam(operator.name) === selectedTeamFilter,
+      )
+      .map((operator) => ({
+        name: operator.name,
+        shifts: getMonthData(month, operator.row),
+      }));
+    // Ordenar la grilla por el equipo definido en PLAN (Equipo 1, 2, 3...).
+    // Los operadores que no estén asignados a un equipo quedan al final.
+    const getTeamOrder = (operatorName) => {
+      const index = PLAN.equipos.findIndex((team) =>
+        team.miembros.some((member) => member.nombre === operatorName),
+      );
+      return index === -1 ? Number.MAX_SAFE_INTEGER : index;
+    };
+
     monthData.sort((a, b) => {
-      const keyA = buildPatternKey(a);
-      const keyB = buildPatternKey(b);
-
-      const cmp = keyA.localeCompare(keyB);
-
-      if (cmp !== 0) return cmp;
-
+      const teamDifference = getTeamOrder(a.name) - getTeamOrder(b.name);
+      if (teamDifference !== 0) return teamDifference;
       return a.name.localeCompare(b.name, "es");
     });
 
@@ -1009,8 +1447,8 @@ function renderAllOperatorsCalendar() {
 
     let table = `
             <h2>
-                <span>${month.name} · Cuadrante general</span>
-                <small>${month.year} · ${operators.length} operadores</small>
+                <span class="mes" >${month.name} </span>
+                <small>${month.year} · ${monthData.length} operadores</small>
             </h2>
             <p class="all-view-note">Cada fila representa un operador. Desliza horizontalmente para consultar todos los días del mes.</p>
             <div class="all-operators-wrap">
@@ -1055,7 +1493,12 @@ function renderAllOperatorsCalendar() {
           table += `<td${todayId} class="no-data-cell${todayClass}" title="Sin datos">—</td>`;
         } else if (code) {
           const shift = SHIFTS[code];
-          table += `<td${todayId} class="shift-cell ${shiftClass(code)}${todayClass}" title="${escapeHTML(shift.name)} · ${escapeHTML(shift.time)}">${code}</td>`;
+          const ahora = isCurrentShift(
+            new Date(month.year, month.index, day),
+            code,
+            slot,
+          );
+          table += `<td${todayId} class="shift-cell ${shiftClass(code)}${todayClass}${ahora ? " en-turno-cell" : ""}" title="${ahora ? "En turno ahora · " : ""}${escapeHTML(shift.name)} · ${escapeHTML(shift.time)}">${code}</td>`;
         } else {
           table += `<td${todayId} class="free-cell${todayClass}" title="Día libre">L</td>`;
         }
@@ -1069,8 +1512,14 @@ function renderAllOperatorsCalendar() {
   });
 }
 
+/**
+ * Punto único de dibujado. Con operador: hoy, próximos 7 días, estadísticas y calendario.
+ * Sin operador: vista conjunta. Después guarda la selección en localStorage.
+ */
 function render() {
   if (!operators.length) return;
+  $("icsBtn").hidden = !currentOperator;
+  if (typeof renderAdminModule === "function") renderAdminModule();
 
   if (currentOperator) {
     const row = currentOperator.row;
@@ -1099,6 +1548,9 @@ function render() {
 
 $("todayBtn").addEventListener("click", goToday);
 
+/**
+ * Botón "Ir a hoy": restablece filtros al mes actual, redibuja y desplaza hasta hoy.
+ */
 function goToday() {
   const today = getToday();
 
@@ -1132,12 +1584,259 @@ $("monthFilter").addEventListener("change", function () {
   if (operators.length) render();
 });
 
+$("yearFilter").addEventListener("change", function () {
+  selectedYearFilter = this.value || "all";
+  if (operators.length) render();
+});
+
 $("printBtn").addEventListener("click", function () {
   window.print();
 });
 
+/* =========================================
+   MEJORAS: equipos, validaciones, gestión y auditoría
+========================================= */
+function getOperatorTeam(name, date = getToday()) {
+  const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const entries = PLAN.equipos.flatMap((team) =>
+    team.miembros.filter((m) => m.nombre === name).map((m) => ({ team, m })),
+  );
+  const current =
+    entries.find(
+      ({ m }) => (!m.desde || m.desde <= key) && (!m.hasta || m.hasta >= key),
+    ) || entries[entries.length - 1];
+  return current ? current.team.nombre : "Sin equipo";
+}
+
+function saveManagementData() {
+  try {
+    localStorage.setItem(OVERRIDES_KEY, JSON.stringify(runtimeOverrides));
+    localStorage.setItem(SWAPS_KEY, JSON.stringify(swapRequests));
+    localStorage.setItem(AUDIT_KEY, JSON.stringify(auditLog.slice(0, 100)));
+  } catch (error) {
+    console.warn("No se pudo guardar la gestión local.", error);
+  }
+}
+
+function loadManagementData() {
+  try {
+    runtimeOverrides = JSON.parse(localStorage.getItem(OVERRIDES_KEY) || "[]");
+    swapRequests = JSON.parse(localStorage.getItem(SWAPS_KEY) || "[]");
+    auditLog = JSON.parse(localStorage.getItem(AUDIT_KEY) || "[]");
+  } catch (error) {
+    runtimeOverrides = [];
+    swapRequests = [];
+    auditLog = [];
+  }
+}
+
+function addAudit(message) {
+  auditLog.unshift({ date: new Date().toISOString(), message });
+  auditLog = auditLog.slice(0, 100);
+  saveManagementData();
+}
+
+function renderManagementPanels() {
+  const names = operators.map((o) => o.name);
+  ["exceptionOperator", "swapFromOperator", "swapToOperator"].forEach((id) => {
+    const select = $(id);
+    if (!select) return;
+    const previous = select.value;
+    select.innerHTML = names
+      .map(
+        (name) =>
+          `<option value="${escapeHTML(name)}">${escapeHTML(name)}</option>`,
+      )
+      .join("");
+    if (names.includes(previous)) select.value = previous;
+  });
+  const requests = $("swapRequests");
+  if (requests) {
+    requests.innerHTML = swapRequests.length
+      ? swapRequests
+          .map(
+            (r) => `
+      <div class="log-item">
+        <div><strong>${escapeHTML(r.from)}</strong> ↔ <strong>${escapeHTML(r.to)}</strong><small>${escapeHTML(r.date)} · ${escapeHTML(r.status)}</small></div>
+        ${r.status === "Pendiente" ? `<button class="secondary swap-approve" data-id="${r.id}" type="button">Marcar aprobada</button>` : ""}
+      </div>`,
+          )
+          .join("")
+      : '<p class="management-hint">No hay solicitudes pendientes.</p>';
+    requests.querySelectorAll(".swap-approve").forEach((button) =>
+      button.addEventListener("click", () => {
+        const request = swapRequests.find((r) => r.id === button.dataset.id);
+        if (!request) return;
+        request.status = "Aprobada";
+        addAudit(
+          `Intercambio aprobado: ${request.from} ↔ ${request.to} (${request.date}). Registra los turnos resultantes en el formulario de cambios.`,
+        );
+        renderManagementPanels();
+      }),
+    );
+  }
+  const log = $("auditLog");
+  if (log)
+    log.innerHTML = auditLog.length
+      ? auditLog
+          .slice(0, 12)
+          .map(
+            (entry) =>
+              `<div class="log-item"><span>${escapeHTML(entry.message)}</span><small>${new Date(entry.date).toLocaleString("es-ES")}</small></div>`,
+          )
+          .join("")
+      : '<p class="management-hint">Todavía no hay modificaciones registradas.</p>';
+  const overrides = $("overrideList");
+  if (overrides) {
+    overrides.innerHTML = runtimeOverrides.length
+      ? runtimeOverrides
+          .map(
+            (item) =>
+              `<div class="log-item"><span><strong>${escapeHTML(item.operator)}</strong><small>${escapeHTML(item.from)} → ${escapeHTML(item.to)} · ${escapeHTML(item.shift || "LIBRE")}</small></span><button class="danger override-delete" data-id="${item.id}" type="button">Eliminar</button></div>`,
+          )
+          .join("")
+      : '<p class="management-hint">No hay cambios manuales.</p>';
+    overrides.querySelectorAll(".override-delete").forEach((button) =>
+      button.addEventListener("click", () => {
+        const item = runtimeOverrides.find(
+          (entry) => entry.id === button.dataset.id,
+        );
+        if (
+          !item ||
+          !confirm(
+            `¿Eliminar el cambio de ${item.operator} (${item.from} a ${item.to})?`,
+          )
+        )
+          return;
+        runtimeOverrides = runtimeOverrides.filter(
+          (entry) => entry.id !== item.id,
+        );
+        addAudit(
+          `Se eliminó el cambio manual de ${item.operator} (${item.from} a ${item.to}).`,
+        );
+        render();
+      }),
+    );
+  }
+}
+
+function validateSchedule() {
+  const issues = [];
+  const year = new Date().getFullYear();
+  const monthIndex = new Date().getMonth();
+  const totalDays = new Date(year, monthIndex + 1, 0).getDate();
+  operators.forEach((op) => {
+    let previousEnd = null;
+    for (let day = 1; day <= totalDays; day++) {
+      const date = new Date(year, monthIndex, day);
+      const code = getShiftForDate(date, op.row);
+      if (!code || !SHIFTS[code]) continue;
+      const [startHour, , endHour] = SHIFTS[code].time
+        .match(/\d\d/g)
+        .map(Number);
+      const start = new Date(year, monthIndex, day, startHour);
+      const end = new Date(year, monthIndex, day, endHour);
+      if (endHour <= startHour) end.setDate(end.getDate() + 1);
+      if (previousEnd) {
+        const restHours = (start - previousEnd) / 3600000;
+        if (restHours >= 0 && restHours < 11) {
+          issues.push(
+            `${op.name}: ${date.toLocaleDateString("es-ES")} · solo ${restHours.toFixed(1)} h entre turnos.`,
+          );
+        }
+      }
+      previousEnd = end;
+    }
+  });
+  return issues;
+}
+
+function renderInsights() {
+  const host = $("insightsContent");
+  if (!host || !operators.length) return;
+  const teams = PLAN.equipos.map((team) => ({
+    name: team.nombre,
+    people: team.miembros.filter(
+      (member) =>
+        operators.some((op) => op.name === member.nombre) &&
+        getOperatorTeam(member.nombre) === team.nombre,
+    ).length,
+  }));
+  const issues = validateSchedule();
+  const currentMonth = months.find(
+    (m) =>
+      m.year === new Date().getFullYear() && m.index === new Date().getMonth(),
+  );
+  const monthLabel = currentMonth
+    ? `${capitalize(currentMonth.name)} ${currentMonth.year}`
+    : "Mes actual sin datos";
+  host.innerHTML = `
+    <div class="insight-cards">
+      <article class="insight-card"><small>Personal</small><strong>${operators.length}</strong></article>
+      <article class="insight-card"><small>Equipos</small><strong>${PLAN.equipos.length}</strong></article>
+      <article class="insight-card"><small>Cambios manuales</small><strong>${runtimeOverrides.length}</strong></article>
+      <article class="insight-card"><small>Solicitudes pendientes</small><strong>${swapRequests.filter((r) => r.status === "Pendiente").length}</strong></article>
+    </div>
+    <h4>Distribución por equipos · ${escapeHTML(monthLabel)}</h4>
+    <div class="team-overview">${teams.map((t) => `<div class="team-chip"><strong>${escapeHTML(t.name)}</strong><span>${t.people} integrantes</span></div>`).join("")}</div>
+    <h4>Comprobación de cobertura</h4>
+    <p class="${issues.length ? "validation-warning" : "validation-ok"}">${issues.length ? `Se han detectado ${issues.length} posibles descansos inferiores a 11 horas. Revisa el detalle:` : "No se detectan descansos inferiores a 11 horas en el mes actual."}</p>
+    ${
+      issues.length
+        ? `<details><summary>Ver incidencias (primeras 20)</summary><ul>${issues
+            .slice(0, 20)
+            .map((i) => `<li>${escapeHTML(i)}</li>`)
+            .join("")}</ul></details>`
+        : ""
+    }
+    <p class="management-hint">Aviso orientativo configurable: no es una certificación de cumplimiento legal. Comprueba siempre el convenio y las reglas aplicables.</p>`;
+}
+
+$("teamFilter")?.addEventListener("change", function () {
+  selectedTeamFilter = this.value || "all";
+  if (operators.length && !currentOperator) render();
+});
+
+$("exceptionForm")?.addEventListener("submit", function (event) {
+  event.preventDefault();
+  const operator = $("exceptionOperator").value;
+  const from = $("exceptionFrom").value;
+  const to = $("exceptionTo").value;
+  const shift = $("exceptionShift").value;
+  if (!operator || !from || !to || from > to)
+    return alert("Comprueba el trabajador y el rango de fechas.");
+  const item = { id: `${Date.now()}`, operator, from, to, shift };
+  runtimeOverrides.push(item);
+  addAudit(`${operator}: ${shift || "LIBRE"} del ${from} al ${to}.`);
+  this.reset();
+  render();
+});
+
+$("swapForm")?.addEventListener("submit", function (event) {
+  event.preventDefault();
+  const from = $("swapFromOperator").value;
+  const to = $("swapToOperator").value;
+  const date = $("swapDate").value;
+  if (!date || !from || !to || from === to)
+    return alert("Selecciona dos trabajadores distintos y una fecha.");
+  swapRequests.unshift({
+    id: `${Date.now()}`,
+    from,
+    to,
+    date,
+    status: "Pendiente",
+  });
+  addAudit(`Solicitud de intercambio: ${from} ↔ ${to} (${date}), pendiente.`);
+  this.reset();
+  renderManagementPanels();
+  renderInsights();
+});
+
 const THEME_KEY = "turnos_operaciones_theme_v1";
 
+/**
+ * Activa o desactiva el modo oscuro (clase dark-mode en <body>) y recuerda la elección.
+ */
 function applyTheme(dark) {
   document.body.classList.toggle("dark-mode", dark);
   $("themeBtn").textContent = dark ? "☀️ Modo claro" : "🌙 Modo oscuro";
@@ -1159,13 +1858,11 @@ $("themeBtn").addEventListener("click", function () {
       ========================================= */
 
 const ReportModel = {
+  /**
+   * Meses (según filtros) y operadores (uno o todos) que entran en el informe.
+   */
   getSelection() {
-    const selectedMonths =
-      selectedMonthFilter === "all"
-        ? [...months]
-        : months.filter(
-            (month) => `${month.year}-${month.index}` === selectedMonthFilter,
-          );
+    const selectedMonths = getVisibleMonths();
 
     const selectedOperators = currentOperator
       ? [currentOperator]
@@ -1174,8 +1871,14 @@ const ReportModel = {
     return { selectedMonths, selectedOperators };
   },
 
-  buildRows() {
-    const { selectedMonths, selectedOperators } = this.getSelection();
+  /**
+   * Construye la tabla del informe: filas DETALLE por día, RESUMEN por persona y mes, y totales.
+   * Con `onlyMonth` genera solo ese mes (una hoja de Excel por mes).
+   */
+  buildRows(onlyMonth) {
+    const selection = this.getSelection();
+    const selectedMonths = onlyMonth ? [onlyMonth] : selection.selectedMonths;
+    const selectedOperators = selection.selectedOperators;
     const output = [];
     const totals = this.createTotals();
 
@@ -1358,6 +2061,9 @@ const ReportModel = {
     return { rows: output, selectedMonths, selectedOperators };
   },
 
+  /**
+   * Contadores a cero para los totales: turnos, centros, libres, horas y días.
+   */
   createTotals() {
     return {
       MA: 0,
@@ -1374,12 +2080,18 @@ const ReportModel = {
     };
   },
 
+  /**
+   * Suma los contadores de `source` en `target`.
+   */
   addTotals(target, source) {
     Object.keys(target).forEach((key) => {
       target[key] += source[key] || 0;
     });
   },
 
+  /**
+   * Convierte filas a texto CSV (separador ;, con BOM para que Excel respete los acentos).
+   */
   toCSV(rows) {
     const escape = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
     return "\uFEFF" + rows.map((row) => row.map(escape).join(";")).join("\r\n");
@@ -1392,6 +2104,9 @@ const ReportModel = {
       ========================================= */
 
 const ReportView = {
+  /**
+   * Crea y descarga el .xlsx con la librería SheetJS: una hoja por mes y "Resumen general".
+   */
   downloadWorkbook(monthSheets, summaryRows, filename) {
     if (!window.XLSX) {
       alert(
@@ -1456,6 +2171,9 @@ const ReportView = {
       ========================================= */
 
 const ReportController = {
+  /**
+   * Orquesta el informe: pide los datos al modelo, ordena las hojas y le pasa el resultado a la vista.
+   */
   export() {
     if (!operators.length) {
       alert("Primero debes cargar una planificación.");
@@ -1463,29 +2181,18 @@ const ReportController = {
     }
 
     const report = ReportModel.buildRows();
-    const monthSheets = [];
-    const previousMonthFilter = selectedMonthFilter;
-
-    // Genera una hoja independiente por cada mes que entra en el filtro.
-    try {
-      report.selectedMonths.forEach((month) => {
-        selectedMonthFilter = `${month.year}-${month.index}`;
-        const monthlyReport = ReportModel.buildRows();
-        monthSheets.push({
-          name: `${month.name} ${month.year}`,
-          rows: monthlyReport.rows,
-        });
-      });
-    } finally {
-      selectedMonthFilter = previousMonthFilter;
-    }
+    // Una hoja independiente por cada mes del filtro.
+    const monthSheets = report.selectedMonths.map((month) => ({
+      name: `${month.name} ${month.year}`,
+      rows: ReportModel.buildRows(month).rows,
+    }));
 
     const monthLabel =
-      selectedMonthFilter === "all"
-        ? "TODOS_LOS_MESES"
-        : (report.selectedMonths[0]?.name || "MES") +
-          "_" +
-          (report.selectedMonths[0]?.year || "");
+      report.selectedMonths.length === 1
+        ? `${report.selectedMonths[0].name}_${report.selectedMonths[0].year}`
+        : selectedYearFilter !== "all"
+          ? `AÑO_${selectedYearFilter}`
+          : "TODOS_LOS_MESES";
     const operatorLabel = currentOperator
       ? currentOperator.name
       : "TODOS_LOS_OPERADORES";
@@ -1506,6 +2213,58 @@ const ReportController = {
 
 $("exportBtn").addEventListener("click", () => ReportController.export());
 
+/**
+ * Descarga un .ics con los turnos del operador elegido para importarlo en el calendario del móvil.
+ * Usa horas "flotantes" (sin zona horaria): se interpretan en la hora local del dispositivo.
+ * Si el turno acaba antes de empezar (noche), el evento termina al día siguiente.
+ */
+function exportICS() {
+  if (!currentOperator) return;
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = (d, h) =>
+    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(h)}0000`;
+  const slug = normalize(currentOperator.name).replace(/[^A-Z0-9]+/g, "-");
+  const dtstamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d+Z$/, "Z");
+  const out = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Turnos Operaciones//ES",
+    "CALSCALE:GREGORIAN",
+    `X-WR-CALNAME:Turnos ${currentOperator.name}`,
+  ];
+  months.forEach((month) => {
+    getMonthData(month, currentOperator.row).forEach((code, day) => {
+      if (!code) return;
+      const [startH, , endH] = SHIFTS[code].time.match(/\d\d/g).map(Number);
+      const start = new Date(month.year, month.index, day);
+      const end = new Date(start);
+      if (endH <= startH) end.setDate(end.getDate() + 1);
+      out.push(
+        "BEGIN:VEVENT",
+        `UID:${stamp(start, 0)}-${code}-${slug}@turnos`,
+        `DTSTAMP:${dtstamp}`,
+        `DTSTART:${stamp(start, startH)}`,
+        `DTEND:${stamp(end, endH)}`,
+        `SUMMARY:${code} · ${SHIFTS[code].name}`,
+        "END:VEVENT",
+      );
+    });
+  });
+  out.push("END:VCALENDAR");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(
+    new Blob([out.join("\r\n")], { type: "text/calendar;charset=utf-8" }),
+  );
+  a.download = `turnos_${slug}.ics`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$("icsBtn").addEventListener("click", exportICS);
+
 /* =========================================
    CAMBIAR AÑO
 ========================================= */
@@ -1521,6 +2280,7 @@ $("year").addEventListener("change", function () {
   }
 
   detectMonths();
+  selectedYearFilter = "all";
   selectedMonthFilter = "all";
   statsStartDate = "";
   statsEndDate = "";
@@ -1562,8 +2322,11 @@ $("resetBtn").addEventListener("click", function () {
   $("printBtn").disabled = true;
   $("exportBtn").disabled = true;
   $("monthFilter").disabled = true;
+  $("yearFilter").disabled = true;
+  $("yearFilter").innerHTML = '<option value="all">Todos los años</option>';
   $("monthFilter").innerHTML =
     '<option value="all">Todos los meses disponibles</option>';
+  selectedYearFilter = "all";
   selectedMonthFilter = "all";
   statsStartDate = "";
   statsEndDate = "";
@@ -1602,6 +2365,10 @@ $("resetBtn").addEventListener("click", function () {
    INICIO AUTOMÁTICO
 ========================================= */
 
+/*
+ * Arranque: genera `rows` desde el plan, detecta meses y operadores, activa los botones y dibuja.
+ * Si js/plan.js tiene un error, se muestra en la barra de estado en lugar de dejar la página en blanco.
+ */
 (function init() {
   try {
     const savedTheme = localStorage.getItem(THEME_KEY);
@@ -1613,48 +2380,38 @@ $("resetBtn").addEventListener("click", function () {
     console.warn(error);
   }
 
-  fetch("horarios2026.csv")
-    .then((r) => {
-      if (!r.ok) {
-        throw new Error("No existe CSV remoto");
-      }
+  try {
+    loadManagementData();
+    if (typeof bootAdminData === "function") bootAdminData();
+    $("teamFilter").innerHTML =
+      '<option value="all">Todos los equipos</option>' +
+      PLAN.equipos
+        .map(
+          (t) =>
+            `<option value="${escapeHTML(t.nombre)}">${escapeHTML(t.nombre)}</option>`,
+        )
+        .join("");
+    rows = buildRowsFromPlan();
+    $("year").value = new Date().getFullYear();
+    detectMonths();
+    fillOperators();
+    selectCurrentMonthByDefault();
 
-      return r.text();
-    })
-    .then((csv) => {
-      csvContent = csv;
+    $("todayBtn").disabled = false;
+    $("printBtn").disabled = false;
+    $("exportBtn").disabled = false;
+    $("monthFilter").disabled = false;
 
-      rows = parseCSV(csv);
+    render();
+    scrollToTodayAfterRender();
 
-      $("year").value = new Date().getFullYear();
+    watchShiftChange();
+    if (typeof initAdmin === "function") initAdmin();
 
-      detectMonths();
-
-      fillOperators();
-
-      // Seleccionar automáticamente el mes actual.
-      selectCurrentMonthByDefault();
-
-      // Activar controles.
-      $("todayBtn").disabled = false;
-      $("printBtn").disabled = false;
-      $("exportBtn").disabled = false;
-      $("monthFilter").disabled = false;
-
-      // Dibujar el calendario.
-      render();
-
-      // Ir visualmente al mes y día actual.
-      scrollToTodayAfterRender();
-
-      $("fileStatus").textContent = "✓ CSV cargado automáticamente";
-
-      updateStorageStatus(false);
-    })
-    .catch((error) => {
-      console.error("Error cargando CSV remoto:", error);
-
-      // Si falla GitHub, intentar recuperar la planificación local.
-      restoreCSV();
-    });
+    $("fileStatus").textContent = "✓ Turnos generados desde el plan";
+    updateStorageStatus(true, "● Plan de turnos cargado");
+  } catch (error) {
+    console.error("Error en js/plan.js:", error);
+    $("fileStatus").textContent = "⚠ Error en js/plan.js: " + error.message;
+  }
 })();
