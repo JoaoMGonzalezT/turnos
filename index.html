@@ -11,15 +11,13 @@
   </head>
 
   <body>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+    <script src="js/supabase.js"></script>
     <header class="header">
       <h1>📅 Calendario de Operaciones (BETA)</h1>
       <p>Gestión anual de turnos y planificación de operadores</p>
       <div id="storageStatus"></div>
-      <div id="admin" style="display: none">
-        <button id="adminBtn" class="secondary" type="button">
-          🔒 Administrador
-        </button>
-      </div>
     </header>
 
     <div class="toolbar">
@@ -72,11 +70,11 @@
 
       <button id="printBtn" class="secondary" disabled>🖨️ Imprimir</button>
 
-      <button id="exportBtn" class="secondary" disabled>
+      <button id="exportBtn" class="secondary" disabled hidden>
         ⬇️ Descargar Excel
       </button>
 
-      <button id="icsBtn" class="secondary" type="button">
+      <button id="icsBtn" class="secondary" type="button" hidden>
         📆 Añadir a mi calendario
       </button>
 
@@ -89,8 +87,8 @@
         🌙 Modo oscuro
       </button>
 
-      <button id="resetBtn" class="danger" hidden>
-        🗑️ Borrar planificación
+      <button id="adminBtn" class="secondary" type="button">
+        🔐 Administrador
       </button>
 
       <span id="fileStatus" class="status"> Sin archivo cargado </span>
@@ -114,6 +112,10 @@
       <p style="color: #94a3b8">Sin datos disponibles.</p>
     </div>
 
+    <section id="adminPanel" class="panel" hidden>
+      <div id="adminContent"></div>
+    </section>
+
     <div class="legend">
       <div class="legend-item">
         <span class="legend-color ma"></span>MA · Mañana Arteixo
@@ -133,6 +135,9 @@
       <div class="legend-item">
         <span class="legend-color nl"></span>NL · Noche Laracha
       </div>
+      <div class="legend-item">
+        <span class="legend-color ahora"></span>Turno en curso (ahora)
+      </div>
     </div>
 
     <div id="container">
@@ -142,7 +147,23 @@
       </div>
     </div>
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-    <script src="js/plan.js"></script>
+    <dialog id="adminDialog" aria-labelledby="adminTitulo">
+      <form id="adminForm" autocomplete="off">
+        <h3 id="adminTitulo">🔐 Administrador</h3>
+        <label
+          >Contraseña<input id="adminPass" type="password" required
+        /></label>
+        <p id="adminError" class="admin-error" role="alert"></p>
+        <div class="admin-actions">
+          <button type="submit" class="secondary">Entrar</button>
+          <button type="button" id="adminCancel" class="secondary">
+            Cancelar
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="js/admin.js" defer></script>
     <script src="js/app.js" defer></script>
   </body>
 </html>
